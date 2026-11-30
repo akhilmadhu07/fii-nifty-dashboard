@@ -10,6 +10,7 @@ switched on/off or swapped by template from the sidebar.
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import sys
@@ -701,6 +702,292 @@ def fetch_sector_series():
     return [r for r in results if r is not None]
 
 
+
+# ---------------------------------------------------------------------------
+# Portfolio risk: concentration, volatility, drawdown, sensitivity to Nifty.
+# Portfolios live in st.session_state (name -> holdings table) and are built in
+# the browser or imported from a CSV (ticker, quantity, optional entry_price).
+# Nothing is pre-filled: with no portfolio created yet, the panel only offers
+# create and upload. CSV download/upload is how a portfolio survives a restart,
+# since Streamlit Cloud's free tier does not keep files on the server.
+# ---------------------------------------------------------------------------
+EMPTY_PORTFOLIO = pd.DataFrame({"ticker": pd.Series(dtype="str"), "quantity": pd.Series(dtype="float"),
+                                "entry_price": pd.Series(dtype="float")})
+
+
+def _portfolio_from_csv_bytes(file_bytes):
+    """Parses an uploaded CSV (columns: ticker, quantity, optional entry_price) into a clean
+    holdings dataframe, or returns None if it doesn't look right."""
+    try:
+        d = pd.read_csv(io.BytesIO(file_bytes))
+        if not {"ticker", "quantity"}.issubset(d.columns) or d.empty:
+            return None
+        if "entry_price" not in d.columns:
+            d["entry_price"] = None
+        d["ticker"] = d["ticker"].astype(str).str.strip().str.upper()
+        d["quantity"] = pd.to_numeric(d["quantity"], errors="coerce")
+        d["entry_price"] = pd.to_numeric(d["entry_price"], errors="coerce")
+        d = d[["ticker", "quantity", "entry_price"]].dropna(subset=["ticker", "quantity"])
+        return d if not d.empty else None
+    except Exception:
+        return None
+
+
+def _holding_prices(ticker):
+    try:
+        import yfinance as yf
+        h = yf.Ticker(ticker).history(period="1y", interval="1d")["Close"].dropna()
+        if len(h) < 6:
+            return None
+        h.index = pd.to_datetime(h.index).tz_localize(None).normalize()
+        return dict(ticker=ticker, series=h)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_portfolio_prices(tickers: tuple):
+    with ThreadPoolExecutor(max_workers=max(len(tickers), 1)) as ex:
+        results = list(ex.map(_holding_prices, tickers))
+    return {r["ticker"]: r["series"] for r in results if r is not None}
+
+
+def compute_portfolio_risk(holdings: pd.DataFrame):
+    """Returns None if price data could not be fetched for enough holdings, otherwise a dict
+    with per-holding weights, concentration (HHI), annualised volatility, max drawdown, and
+    beta vs Nifty - each computed directly from fetched price history, nothing simulated."""
+    tickers = tuple(holdings["ticker"].tolist())
+    prices = fetch_portfolio_prices(tickers)
+    if len(prices) < max(2, len(tickers) // 2):
+        return None
+
+    frame = pd.DataFrame(prices).dropna(how="all").ffill().dropna()
+    if len(frame) < 10:
+        return None
+
+    qty = holdings.set_index("ticker")["quantity"]
+    have = [t for t in tickers if t in frame.columns]
+    qty = qty.reindex(have)
+
+    value_series = (frame[have] * qty).sum(axis=1)
+    latest_prices = frame[have].iloc[-1]
+    latest_value = float((latest_prices * qty).sum())
+    weights = (latest_prices * qty) / latest_value if latest_value else latest_prices * 0
+
+    hhi = float((weights ** 2).sum() * 10000)  # standard 0-10,000 HHI scale
+
+    port_ret = value_series.pct_change().dropna()
+    ann_vol = float(port_ret.std() * np.sqrt(252) * 100) if len(port_ret) > 5 else None
+    dd = float((value_series / value_series.cummax() - 1).min() * 100)
+
+    beta = None
+    if not hist.empty:
+        nifty_s = hist.set_index("date")["close"]
+        aligned = pd.concat([port_ret.rename("p"), nifty_s.pct_change().rename("n")], axis=1).dropna()
+        if len(aligned) > 10:
+            o = ols_test(aligned["n"].to_numpy(float), aligned["p"].to_numpy(float))
+            beta = o["slope"] if o else None
+
+    entry = holdings.set_index("ticker")["entry_price"].reindex(have)
+    pnl = None
+    if entry.notna().any():
+        pnl = float(((latest_prices - entry).fillna(0) * qty).sum())
+
+    return dict(
+        value=latest_value, weights=weights.sort_values(ascending=False), hhi=hhi,
+        ann_vol=ann_vol, max_dd=dd, beta=beta, pnl=pnl, n_holdings=len(have),
+        n_requested=len(tickers), value_series=value_series,
+    )
+
+
+def hhi_band(hhi: float):
+    if hhi < 1500:
+        return "Low concentration", LIME
+    if hhi < 2500:
+        return "Moderate concentration", AMBER
+    return "High concentration", RED
+
+
+def panel_portfolio_risk():
+    st.session_state.setdefault("portfolios", {})
+    st.session_state.setdefault("active_portfolio", None)
+    portfolios = st.session_state["portfolios"]
+
+    with card("portfolio"):
+        st.markdown(H('<div class="card-title">Portfolio risk</div>'
+                      '<div class="card-sub">concentration, volatility, drawdown, and sensitivity to Nifty</div>'),
+                    unsafe_allow_html=True)
+
+        names = list(portfolios.keys())
+        pick_options = names + ["+ New portfolio"]
+        if st.session_state["active_portfolio"] not in names and names:
+            st.session_state["active_portfolio"] = names[0]
+        default_idx = (pick_options.index(st.session_state["active_portfolio"])
+                       if st.session_state["active_portfolio"] in names else len(pick_options) - 1)
+
+        # A widget with a key remembers its own value, so after create / rename / delete the new
+        # selection has to be pushed into that state *before* the widget is drawn. The *_next and
+        # reset flags below are set by the buttons and consumed here on the following run.
+        if "portfolio_picker_next" in st.session_state:
+            st.session_state["portfolio_picker"] = st.session_state.pop("portfolio_picker_next")
+        if st.session_state.pop("portfolio_reset_new_name", False):
+            st.session_state.pop("new_portfolio_name", None)
+        if st.session_state.get("portfolio_picker") not in pick_options:
+            st.session_state["portfolio_picker"] = pick_options[default_idx]
+
+        sel_col, action_col, del_col = st.columns([1.4, 1.4, 0.6])
+        with sel_col:
+            choice = st.selectbox("Portfolio", pick_options, index=default_idx, key="portfolio_picker")
+
+        if choice == "+ New portfolio":
+            with action_col:
+                new_name = st.text_input("Name it", value=f"Portfolio {len(names) + 1}", key="new_portfolio_name")
+            if st.button("Create", key="create_portfolio_btn") and new_name.strip():
+                nm = new_name.strip()
+                portfolios.setdefault(nm, EMPTY_PORTFOLIO.copy())
+                st.session_state["active_portfolio"] = nm
+                st.session_state["portfolio_picker_next"] = nm
+                st.session_state["portfolio_reset_new_name"] = True
+                st.rerun()
+            active_name = None
+        else:
+            active_name = choice
+            st.session_state["active_portfolio"] = active_name
+            with action_col:
+                renamed = st.text_input("Rename to", value=active_name, key=f"rename_input_{active_name}")
+                if st.button("Rename", key=f"rename_btn_{active_name}") and renamed.strip() and renamed.strip() != active_name:
+                    if renamed.strip() not in portfolios:
+                        st.session_state["portfolios"] = {(renamed.strip() if k == active_name else k): v
+                                                          for k, v in portfolios.items()}
+                        st.session_state["active_portfolio"] = renamed.strip()
+                        st.session_state["portfolio_picker_next"] = renamed.strip()
+                        st.rerun()
+                    else:
+                        st.caption("That name is already used by another portfolio.")
+            with del_col:
+                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                if st.button("Delete", key=f"delete_{active_name}"):
+                    del portfolios[active_name]
+                    remaining = list(portfolios.keys())
+                    st.session_state["active_portfolio"] = remaining[0] if remaining else None
+                    st.session_state["portfolio_picker_next"] = remaining[0] if remaining else "+ New portfolio"
+                    st.rerun()
+
+        if active_name is None:
+            st.markdown('<div class="tgroup">Add holdings</div>', unsafe_allow_html=True)
+            st.caption("Create a portfolio above, or upload a CSV to start one straight away "
+                      "(columns: ticker, quantity, optional entry_price).")
+            uploaded = st.file_uploader("Upload a CSV", type=["csv"], key="portfolio_csv_uploader_new")
+            if uploaded is not None:
+                parsed = _portfolio_from_csv_bytes(uploaded.getvalue())
+                if parsed is not None:
+                    upload_name = st.text_input("Save this portfolio as", key="upload_name_new",
+                                                value=uploaded.name.rsplit(".", 1)[0])
+                    if st.button("Save uploaded portfolio", key="save_uploaded_btn_new") and upload_name.strip():
+                        portfolios[upload_name.strip()] = parsed
+                        st.session_state["active_portfolio"] = upload_name.strip()
+                        st.session_state["portfolio_picker_next"] = upload_name.strip()
+                        st.rerun()
+                else:
+                    st.caption("That file doesn't look right - make sure it has 'ticker' and 'quantity' columns.")
+            return
+
+        holdings = portfolios[active_name]
+        st.markdown('<div class="tgroup">Holdings</div>', unsafe_allow_html=True)
+        st.caption("Add a row per company. Ticker should be the Yahoo Finance NSE symbol, "
+                  "e.g. RELIANCE.NS, TCS.NS, INFY.NS.")
+        editor_config = {
+            "ticker": st.column_config.TextColumn("Ticker", help="Yahoo Finance NSE symbol, e.g. RELIANCE.NS"),
+            "quantity": st.column_config.NumberColumn("Quantity", min_value=0.0, step=1.0),
+            "entry_price": st.column_config.NumberColumn("Entry price (optional)", min_value=0.0),
+        }
+        # st.data_editor stores edits as changes relative to the table it was given, so feeding its own
+        # output back in as the next input makes edits apply twice / lose focus. Instead the editor gets
+        # a baseline that only changes when the portfolio is switched or replaced (a new version number
+        # in the key gives it a clean state then); the latest edits are saved back into `portfolios`.
+        if st.session_state.get("editor_baseline_name") != active_name or st.session_state.pop("editor_rebase", False):
+            st.session_state["editor_baseline"] = holdings.copy()
+            st.session_state["editor_baseline_name"] = active_name
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+        editor_key = f"editor_{st.session_state.get('editor_version', 0)}"
+        try:
+            edited = st.data_editor(st.session_state["editor_baseline"], num_rows="dynamic", key=editor_key,
+                                    width="stretch", column_config=editor_config)
+        except TypeError:
+            edited = st.data_editor(st.session_state["editor_baseline"], num_rows="dynamic", key=editor_key,
+                                    use_container_width=True, column_config=editor_config)
+        portfolios[active_name] = edited
+
+        up_col, dl_col = st.columns(2)
+        with up_col:
+            replace_file = st.file_uploader("Replace with a CSV", type=["csv"], key=f"replace_uploader_{active_name}")
+            if replace_file is not None:
+                parsed = _portfolio_from_csv_bytes(replace_file.getvalue())
+                if parsed is not None:
+                    if st.button("Replace holdings from this file", key=f"replace_btn_{active_name}"):
+                        portfolios[active_name] = parsed
+                        st.session_state["editor_rebase"] = True
+                        st.rerun()
+                else:
+                    st.caption("That file doesn't look right.")
+        with dl_col:
+            csv_bytes = edited.to_csv(index=False).encode("utf-8")
+            st.download_button("Download this portfolio (CSV)", csv_bytes, file_name=f"{active_name}.csv",
+                               mime="text/csv", key=f"download_{active_name}")
+            st.caption("Streamlit Cloud's free tier resets the server when it restarts, so nothing saved here "
+                      "survives that on its own - download after editing and upload it again next time to "
+                      "bring a portfolio back.")
+
+        holdings_clean = edited.dropna(subset=["ticker", "quantity"])
+        holdings_clean = holdings_clean[holdings_clean["ticker"].astype(str).str.strip() != ""]
+        if holdings_clean.empty:
+            st.caption("Add at least one holding above to see risk numbers.")
+            return
+
+        risk = compute_portfolio_risk(holdings_clean)
+        if risk is None:
+            st.caption("Could not fetch enough price history for these holdings right now "
+                      "(Yahoo Finance may be unreachable, or a ticker may be wrong).")
+            return
+
+        band_label, band_color = hhi_band(risk["hhi"])
+        c1, c2, c3, c4 = st.columns(4)
+        c1.markdown(H(f'<div class="kpi-label">Portfolio value</div><div class="kpi-val">\u20b9{risk["value"]:,.0f}</div>'),
+                   unsafe_allow_html=True)
+        c2.markdown(H(f'<div class="kpi-label">Concentration (HHI)</div>'
+                      f'<div class="kpi-val" style="color:{band_color}">{risk["hhi"]:.0f}</div>'),
+                   unsafe_allow_html=True)
+        c3.markdown(H(f'<div class="kpi-label">Annualised volatility</div>'
+                      f'<div class="kpi-val">{fnum(risk["ann_vol"], 1)}%</div>'), unsafe_allow_html=True)
+        c4.markdown(H(f'<div class="kpi-label">Max drawdown</div>'
+                      f'<div class="kpi-val" style="color:{RED}">{risk["max_dd"]:.1f}%</div>'), unsafe_allow_html=True)
+
+        if risk["pnl"] is not None:
+            st.markdown(H(f'<div class="card-sub" style="margin-top:10px">Unrealised P&amp;L (vs. entry price): '
+                          f'<b style="color:{LIME if risk["pnl"] >= 0 else RED}">\u20b9{risk["pnl"]:+,.0f}</b></div>'),
+                       unsafe_allow_html=True)
+
+        st.markdown('<div class="tgroup">Holding weights</div>', unsafe_allow_html=True)
+        w = risk["weights"]
+        fig = go.Figure(go.Bar(x=w.values * 100, y=w.index, orientation="h",
+                               marker_color=LIME, hovertemplate="%{y}: %{x:.1f}%<extra></extra>"))
+        fig.update_xaxes(title_text="% of portfolio value", title_font=dict(size=11))
+        fig.update_yaxes(autorange="reversed")
+        plot(_stat_layout(fig, max(200, 32 * len(w))), "fig-portfolio-weights")
+
+        beta_txt = fnum(risk["beta"], 2) if risk["beta"] is not None else "n/a"
+        st.markdown(H(
+            f'<div class="tgroup">Interpretation</div>'
+            f'<div class="read-foot">{band_label} (HHI {risk["hhi"]:.0f} on a 0-10,000 scale; above 2,500 is '
+            f'conventionally considered concentrated). Annualised volatility of {fnum(risk["ann_vol"], 1)}% reflects '
+            f'the spread of daily returns over the last year. Max drawdown of {risk["max_dd"]:.1f}% is the worst '
+            f'peak-to-trough fall in portfolio value over that period. Beta of {beta_txt} vs. Nifty 50 means the '
+            f'portfolio has historically moved about {beta_txt}x as much as the index on an average day - above 1 '
+            f'is more sensitive than the market, below 1 is less. Based on {risk["n_holdings"]} of '
+            f'{risk["n_requested"]} holdings with usable price history; covariance between holdings, transaction '
+            f'costs, and taxes are not modelled.</div>'), unsafe_allow_html=True)
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def load_fpi_sector_csv():
     """Optional: NSDL's official fortnightly sector-wise FPI investment data, saved by hand as
@@ -786,6 +1073,7 @@ PAGE_RESEARCH = [
 ]
 PAGE_HEALTH = [
     (["Market mood", "Data health"], [1, 1.2]),
+    (["Portfolio risk"], [1]),
 ]
 PAGE_REPORTS = [
     (["Generate report", "Methodology"], [1, 1.2]),
@@ -1245,7 +1533,7 @@ def panel_nifty_chart():
             intraday = store.realtime.to_dataframe("NIFTY50")
             if intraday.empty or len(intraday) < 2:
                 st.markdown(H('<div class="card-sub" style="padding:80px 0;text-align:center">'
-                              'Collecting live ticks. A new point arrives about every 30 seconds while this page '
+                              f'Collecting live ticks. A new point arrives about every {_refresh_sec} seconds while this page '
                               'is open, so the line builds up in front of you.</div>'), unsafe_allow_html=True)
                 return
             idx = pd.to_datetime(intraday.index)
@@ -1259,7 +1547,7 @@ def panel_nifty_chart():
             move = "gone up" if chg > 0 else ("gone down" if chg < 0 else "stayed flat")
             explain(f"Right now, Nifty 50 is at <b>{last_p:,.2f}</b>. Since you opened this page, it has "
                    f"{move} by about <b>{abs(chg):,.1f} points</b> ({chg_pct:+.2f}%). This updates every "
-                   f"30 seconds on its own.")
+                   f"{_refresh_sec} seconds on its own.")
         else:
             if hist.empty:
                 st.warning("Price history is unavailable right now.")
@@ -2217,7 +2505,7 @@ def panel_methodology():
         st.markdown(H('<div class="read-foot" style="margin-top:6px">'
                       'Statistical tests (correlation, Granger, ADF) are computed on whatever FII/DII history the app currently '
                       'holds, typically 90-120 sessions - thin for Granger causality by academic convention. For the SIP report '
-                      'itself, treat the dashboard as a live demonstration of the method, and the original monthly dataset as '
+                      'itself, treat the dashboard as a live illustration of the method, and the original monthly dataset as '
                       'the record of the finding.</div>'), unsafe_allow_html=True)
 
 
@@ -2677,6 +2965,7 @@ RENDER = {
     "Regime track record": panel_backtest, "Client update": panel_client_update,
     "Sector flows": panel_sector_flows, "Generate report": panel_report,
     "Market mood": panel_market_mood, "Data health": panel_data_health,
+    "Portfolio risk": panel_portfolio_risk,
 }
 
 def render_rows(rows) -> None:
@@ -2732,3 +3021,4 @@ pg = st.navigation([
     st.Page(page_reports, title="Reports", icon="\U0001F4C4"),
 ])
 pg.run()
+
